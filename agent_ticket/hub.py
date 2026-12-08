@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import uuid
@@ -211,6 +212,10 @@ class TicketHub:
         *,
         skills: list[str] | None = None,
     ) -> Participant:
+        if handler is not None:
+            for fn in (handler, getattr(handler, "__call__", None)):
+                if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+                    raise TypeError("Agent handlers must be synchronous functions")
         participant = Participant(
             id=participant_id,
             name=name,
@@ -411,6 +416,8 @@ class TicketHub:
         expected_version: int | None = None,
         **updates: Any,
     ) -> Ticket:
+        if expected_version is not None and expected_version != ticket.version:
+            raise ConcurrencyError(f"Expected version {expected_version}, found {ticket.version}")
         if new_status != ticket.status:
             allowed = VALID_TRANSITIONS[ticket.status]
             if new_status not in allowed:
@@ -430,7 +437,7 @@ class TicketHub:
         )
         saved = self.store.update_ticket(
             updated,
-            expected_version=ticket.version if expected_version is None else expected_version,
+            expected_version=ticket.version,
             event=event,
         )
         self._notify_ticket_update()
@@ -577,10 +584,27 @@ class TicketHub:
         actor_id: str,
         reply: str,
         approved: bool | None = None,
-        expected_version: int | None = None,
+        expected_version: int,
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
+        payload: dict[str, Any] = {"reply": reply, "request_version": expected_version}
+        if approved is not None:
+            payload["approved"] = approved
+
+        def replay_or_conflict() -> Ticket:
+            for event in reversed(self.list_events(ticket_id)):
+                if (event.event_type == EventType.INPUT_PROVIDED
+                        and event.payload.get("request_version") == expected_version):
+                    if event.actor_id == actor_id and event.payload == payload:
+                        return self._require_ticket(ticket_id)
+                    break
+            raise ConcurrencyError(f"Reply conflicts with ticket '{ticket_id}' version {expected_version}")
+
+        if type(expected_version) is not int or expected_version < 1:
+            raise ConcurrencyError("expected_version must be a positive integer")
+        if ticket.version != expected_version:
+            return replay_or_conflict()
         if ticket.status != TicketStatus.WAITING_INPUT:
             raise InvalidTransitionError(
                 f"Ticket '{ticket_id}' is not waiting for input (status={ticket.status.value})"
@@ -590,20 +614,19 @@ class TicketHub:
                 f"Ticket '{ticket_id}' is waiting for '{ticket.waiting_for}', not '{actor_id}'"
             )
 
-        payload: dict[str, Any] = {"reply": reply}
-        if approved is not None:
-            payload["approved"] = approved
-
-        saved = self._transition(
-            ticket,
-            TicketStatus.IN_PROGRESS,
-            actor_id=actor_id,
-            event_type=EventType.INPUT_PROVIDED,
-            payload=payload,
-            expected_version=expected_version,
-            waiting_for=None,
-            pending_prompt=None,
-        )
+        try:
+            saved = self._transition(
+                ticket,
+                TicketStatus.IN_PROGRESS,
+                actor_id=actor_id,
+                event_type=EventType.INPUT_PROVIDED,
+                payload=payload,
+                expected_version=expected_version,
+                waiting_for=None,
+                pending_prompt=None,
+            )
+        except ConcurrencyError:
+            return replay_or_conflict()
         self._maybe_dispatch(saved.id)
         return saved
 
@@ -861,7 +884,11 @@ class TicketHub:
 
         ctx = TicketContext(self, ticket, agent_id=ticket.assignee)
         try:
-            handler(ctx)
+            result = handler(ctx)
+            if inspect.isawaitable(result) or inspect.isasyncgen(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError("Agent handlers must complete synchronously")
         except Exception as exc:
             logger.exception("Agent '%s' failed on ticket '%s'", ticket.assignee, ticket.id)
             latest = self.store.get_ticket(ticket.id)

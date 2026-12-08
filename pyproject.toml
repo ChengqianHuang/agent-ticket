@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-ticket"
-version = "0.1.0"
+version = "0.2.0"
 description = "Out-of-the-box ticket-centric SDK for human-agent and agent-agent collaboration"
 readme = "README.md"
+license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = []
 
@@ -15,3 +16,6 @@ agent-ticket = "agent_ticket.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_ticket*"]
+
+[tool.setuptools.package-data]
+agent_ticket = ["board.html"]

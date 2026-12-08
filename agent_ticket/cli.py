@@ -49,6 +49,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("ticket_id")
     p_reply.add_argument("--by", required=True, help="Participant ID answering the prompt")
     p_reply.add_argument("--reply", required=True, help="Reply text")
+    p_reply.add_argument("--expected-version", type=int, required=True, help="Version shown with the prompt in inbox")
     decision = p_reply.add_mutually_exclusive_group()
     decision.add_argument("--approve", action="store_true", help="Mark approved=True")
     decision.add_argument("--reject", action="store_true", help="Mark approved=False")
@@ -90,7 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tickets = hub.list_inbox(args.participant_id)
             for t in tickets:
                 prompt = f" | prompt: {t.pending_prompt}" if t.pending_prompt else ""
-                print(f"{t.id} [{t.status.value:<13}] {t.title}{prompt}")
+                print(f"{t.id} [{t.status.value:<13}] {t.title} v{t.version}{prompt}")
             if not tickets:
                 print("(inbox empty)")
             return 0
@@ -128,6 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 actor_id=args.by,
                 reply=args.reply,
                 approved=approved,
+                expected_version=args.expected_version,
             )
             print(f"Updated {updated.id} -> {updated.status.value}")
             return 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import sys
 import tempfile
 import unittest
@@ -139,9 +140,9 @@ class TestTicketSDK(unittest.TestCase):
                 self.assertEqual([x.id for x in inbox_alice], [t.id])
 
                 with self.assertRaises(TicketPermissionError):
-                    hub2.provide_input(t.id, actor_id="bob", reply="hijack", approved=True)
+                    hub2.provide_input(t.id, actor_id="bob", reply="hijack", approved=True, expected_version=paused.version)
 
-                hub2.provide_input(t.id, actor_id="alice", reply="Ship it", approved=True)
+                hub2.provide_input(t.id, actor_id="alice", reply="Ship it", approved=True, expected_version=paused.version)
                 done = hub2.wait_for_ticket(t.id, statuses=TERMINAL_STATUSES, timeout=5.0)
                 self.assertIsNotNone(done)
                 self.assertEqual(done.status, TicketStatus.DONE)
@@ -206,7 +207,7 @@ class TestTicketSDK(unittest.TestCase):
             # Approve child ticket via Web API
             approve_req = urllib.request.Request(
                 f"{base_url}/api/tickets/{waiting_id}/provide_input",
-                data=json.dumps({"actor_id": "alice", "reply": "OK", "approved": True}).encode(
+                data=json.dumps({"actor_id": "alice", "reply": "OK", "approved": True, "expected_version": inbox[0].version}).encode(
                     "utf-8"
                 ),
                 headers={"Content-Type": "application/json"},
@@ -230,6 +231,73 @@ class TestTicketSDK(unittest.TestCase):
                 server.server_close()
             hub.close()
 
+    def test_reply_replay_cannot_answer_next_prompt(self) -> None:
+        hub = TicketHub(auto_dispatch=False)
+        self.addCleanup(hub.close)
+        hub.register_human("alice", "Alice")
+        t = hub.create_ticket("Deploy", "Release", created_by="alice")
+        first = hub.request_input(t.id, actor_id="alice", target_id="alice", prompt="Stage?")
+        reply = dict(actor_id="alice", expected_version=first.version, reply="yes", approved=True)
+        with patch.object(hub, "_maybe_dispatch") as dispatch:
+            hub.provide_input(t.id, **reply)
+            second = hub.request_input(t.id, actor_id="alice", target_id="alice", prompt="Publish?")
+            self.assertEqual(hub.provide_input(t.id, **reply), second)
+            with self.assertRaises(ConcurrencyError):
+                hub.provide_input(t.id, **{**reply, "reply": "changed"})
+            dispatch.assert_called_once_with(t.id)
+        events = hub.list_events(t.id)
+        self.assertEqual(sum(e.event_type == EventType.INPUT_PROVIDED for e in events), 1)
+        self.assertEqual(hub.get_ticket(t.id), second)
+
+    def test_async_handler_rejected_and_disguised_coroutine_fails(self) -> None:
+        hub = TicketHub()
+        self.addCleanup(hub.close)
+
+        async def worker(ctx):
+            ctx.resolve("done")
+
+        with self.assertRaisesRegex(TypeError, "synchronous"):
+            hub.agent("worker")(worker)
+        self.assertIsNone(hub.get_participant("worker"))
+        hub.register_agent("wrapped", "Wrapped", lambda ctx: worker(ctx))
+        with self.assertLogs("agent_ticket.hub", level="ERROR"):
+            t = hub.create_ticket("Run", "Run", created_by="wrapped", assignee="wrapped")
+            self.assertTrue(hub.wait_until_idle())
+        self.assertEqual(hub.get_ticket(t.id).status, TicketStatus.FAILED)
+
+    def test_demo_resumes_legacy_patch_without_matching_its_title(self) -> None:
+        demo = runpy.run_path(str(ROOT / "examples" / "01_human_agent_loop.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "demo.db")
+            seed = TicketHub(db_path=path, auto_dispatch=False)
+            try:
+                seed.register_agent("triage", "Coordinator")
+                seed.register_agent("coder", "Coder")
+                root = seed.create_ticket("Release", "Review patch", created_by="triage", assignee="triage")
+                patch_ticket = seed.spawn_subticket(
+                    root.id, title="Custom title", goal="Prepare patch", created_by="triage",
+                    assignee="coder", context={"to_qps": 500},
+                )
+                seed.claim(patch_ticket.id, actor_id="coder")
+            finally:
+                seed.close()
+            hub = demo["build_demo_hub"](path)
+            try:
+                hub.process_ticket(patch_ticket.id)
+                prompt = hub.list_inbox("alice")[0]
+                hub.provide_input(prompt.id, actor_id="alice", reply="Tell me more",
+                                  expected_version=prompt.version)
+                self.assertTrue(hub.wait_until_idle())
+                prompt = hub.list_inbox("alice")[0]
+                self.assertEqual(hub.list_artifacts(prompt.id), [])
+                hub.provide_input(prompt.id, actor_id="alice", reply="Proceed", approved=True,
+                                  expected_version=prompt.version)
+                self.assertTrue(hub.wait_until_idle())
+                self.assertEqual(hub.get_ticket(root.id).status, TicketStatus.DONE)
+                self.assertEqual(len(hub.list_tickets(parent_id=root.id)), 2)
+            finally:
+                hub.close()
+
     def test_cli_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "cli.db")
@@ -238,13 +306,13 @@ class TestTicketSDK(unittest.TestCase):
             hub.register_agent("bot", "Bot")
             t = hub.create_ticket("CLI Test", "Check CLI", created_by="alice", assignee="bot")
             hub.claim(t.id, actor_id="bot")
-            hub.request_input(t.id, actor_id="bot", prompt="Confirm?", target_id="alice")
+            prompt = hub.request_input(t.id, actor_id="bot", prompt="Confirm?", target_id="alice")
             hub.close()
 
             buf = StringIO()
             with patch("sys.stdout", buf):
                 rc1 = cli_main(["--db", db_path, "inbox", "alice"])
-                rc2 = cli_main(["--db", db_path, "reply", t.id, "--by", "alice", "--approve", "--reply", "yes"])
+                rc2 = cli_main(["--db", db_path, "reply", t.id, "--by", "alice", "--approve", "--reply", "yes", "--expected-version", str(prompt.version)])
                 rc3 = cli_main(["--db", db_path, "show", t.id])
 
             self.assertEqual((rc1, rc2, rc3), (0, 0, 0))

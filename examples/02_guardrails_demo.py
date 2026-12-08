@@ -26,7 +26,7 @@ def main() -> None:
         try:
             hub.spawn_subticket(t2.id, title="Child 3", goal="Depth 3", created_by="agent_a")
         except GuardrailError as exc:
-            print(f"[1. Depth Guardrail] 拦截成功 -> {exc}")
+            print(f"[1. Depth Guardrail] Blocked -> {exc}")
 
         # 2. Max handoff hops -> automatic escalation to human
         pingpong = hub.create_ticket("PingPong", "Avoid loop", created_by="alice", assignee="agent_a")
@@ -34,7 +34,7 @@ def main() -> None:
         hub.assign(pingpong.id, assignee_id="agent_a", actor_id="agent_b")  # hop 2
         escalated = hub.assign(pingpong.id, assignee_id="agent_b", actor_id="agent_a")  # hop 3 > 2
         print(
-            f"[2. Hops Guardrail] 状态={escalated.status.value}, "
+            f"[2. Hops Guardrail] status={escalated.status.value}, "
             f"waiting_for={escalated.waiting_for}, prompt={escalated.pending_prompt}"
         )
 
@@ -44,7 +44,7 @@ def main() -> None:
         )
         expired = hub.check_expired_tickets()
         print(
-            f"[3. TTL Escalation] 触发升级数量={len(expired)}, "
+            f"[3. TTL Escalation] escalated={len(expired)}, "
             f"ticket={sla_ticket.id} -> status={expired[0].status.value}"
         )
 
@@ -57,7 +57,7 @@ def main() -> None:
                 fresh.id, assignee_id="agent_a", actor_id="agent_b", expected_version=stale_version
             )
         except ConcurrencyError as exc:
-            print(f"[4. Optimistic Lock] 并发写冲突拦截成功 -> {exc}")
+            print(f"[4. Optimistic Lock] Version conflict -> {exc}")
     finally:
         hub.close()
 
