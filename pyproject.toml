@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-ticket"
-version = "0.2.0"
+version = "0.3.0.dev0"
 description = "Out-of-the-box ticket-centric SDK for human-agent and agent-agent collaboration"
 readme = "README.md"
 license = {file = "LICENSE"}
