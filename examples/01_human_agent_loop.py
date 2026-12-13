@@ -62,7 +62,8 @@ def build_demo_hub(db_path: str) -> TicketHub:
                 title="Prepare rate-limit patch",
                 goal="Prepare a patch to raise the production gateway limit from 100 to 500 QPS.",
                 assignee=CODER,
-                context={"stage": Stage.PATCH, "service": "api-gateway", "from_qps": 100, "to_qps": 500},
+                key="prepare-patch",
+                context={"stage": Stage.PATCH.value, "service": "api-gateway", "from_qps": 100, "to_qps": 500},
             )
             return
 
@@ -79,7 +80,8 @@ def build_demo_hub(db_path: str) -> TicketHub:
                 title="Review rate-limit patch",
                 goal="Check the proposed limit and record the review.",
                 assignee=REVIEWER,
-                context={"stage": Stage.REVIEW, "patch_ticket_id": patch_ticket.id},
+                key=f"review-{patch_ticket.id}",
+                context={"stage": Stage.REVIEW.value, "patch_ticket_id": patch_ticket.id},
             )
             return
 
