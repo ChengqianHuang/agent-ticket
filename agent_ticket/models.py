@@ -6,6 +6,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
+from uuid import uuid4
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid4().hex}"
 
 
 def utc_now_iso() -> str:
@@ -46,10 +51,11 @@ VALID_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
         }
     ),
     TicketStatus.WAITING_INPUT: frozenset(
-        {TicketStatus.IN_PROGRESS, TicketStatus.FAILED, TicketStatus.CANCELLED}
+        {TicketStatus.IN_PROGRESS, TicketStatus.IN_REVIEW, TicketStatus.FAILED, TicketStatus.CANCELLED}
     ),
     TicketStatus.IN_REVIEW: frozenset(
         {
+            TicketStatus.WAITING_INPUT,
             TicketStatus.IN_PROGRESS,
             TicketStatus.DONE,
             TicketStatus.FAILED,
@@ -62,6 +68,20 @@ VALID_TRANSITIONS: dict[TicketStatus, frozenset[TicketStatus]] = {
 }
 
 
+class Action(str, Enum):
+    CLAIM = "claim"
+    ASSIGN = "assign"
+    SUBMIT_REVIEW = "submit_review"
+    REQUEST_CHANGES = "request_changes"
+    REQUEST_INPUT = "request_input"
+    PROVIDE_INPUT = "provide_input"
+    RESOLVE = "resolve"
+    CANCEL = "cancel"
+    ESCALATE = "escalate"
+    FAIL = "fail"
+    RESUME = "resume"
+
+
 class EventType(str, Enum):
     CREATED = "created"
     ASSIGNED = "assigned"
@@ -72,10 +92,68 @@ class EventType(str, Enum):
     ARTIFACT_ADDED = "artifact_added"
     CHILD_COMPLETED = "child_completed"
     ESCALATED = "escalated"
+    RESUME_REQUESTED = "resume_requested"
+
+
+class ExecutionStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class Execution:
+    """A persisted turn. through_seq freezes at start and processed_seq records acknowledgement."""
+
+    id: str
+    ticket_id: str
+    assignee: str
+    ticket_version: int
+    trigger_event_id: str
+    cause: EventType
+    through_seq: int
+    processed_seq: int | None
+    status: ExecutionStatus
+    created_at: str
+    finished_at: str | None
+    error: str | None
+    generation: int = 0
+    lease_until: float | None = None
+    next_retry_at: float | None = None
+    max_attempts: int | None = None
+
+
+@dataclass(frozen=True)
+class Attempt:
+    execution_id: str
+    generation: int
+    worker_id: str
+    started_at: float
+    finished_at: float | None
+    outcome: str | None
+    error: str | None
 
 
 class TicketError(Exception):
     """Base exception for all ticket SDK errors."""
+
+
+class RetryableError(TicketError):
+    """Request another attempt at a transient failure in a durable handler."""
+
+
+class IdempotencyConflict(TicketError):
+    """An effect key was reused for a different logical operation."""
+
+
+class SchemaError(TicketError):
+    """The SQLite database cannot be safely opened or written in the requested mode."""
+
+
+class TicketValidationError(TicketError, ValueError):
+    """Raised when a command argument has an invalid type or value."""
 
 
 class NotFoundError(TicketError):
@@ -90,12 +168,43 @@ class GuardrailError(TicketError):
     """Raised when an operation violates a configured safety guardrail."""
 
 
+class EscalationError(GuardrailError):
+    """A deadline scan finished with one or more rejected escalations."""
+
+    def __init__(self, failures: dict[str, TicketError], escalated: list[Ticket]) -> None:
+        self.failures = failures
+        self.escalated = escalated
+        details = ", ".join(f"{key}: {error}" for key, error in failures.items())
+        super().__init__(f"Failed to escalate {len(failures)} ticket(s): {details}")
+
+
 class ConcurrencyError(TicketError):
     """Raised when an optimistic locking version check fails."""
 
 
 class TicketPermissionError(TicketError):
     """Raised when an actor is not permitted to perform a ticket action."""
+
+
+def require_current_turn(
+    ticket_id: str,
+    agent_id: str,
+    expected_version: int,
+    *,
+    assignee: str | None,
+    version: int,
+    status: TicketStatus,
+) -> None:
+    """A turn ends on any ticket transition, even a transfer back to the same agent."""
+    if (
+        version != expected_version
+        or assignee != agent_id
+        or status not in (TicketStatus.IN_PROGRESS, TicketStatus.IN_REVIEW)
+    ):
+        raise ConcurrencyError(
+            f"Stale turn for agent '{agent_id}' on ticket '{ticket_id}' "
+            f"at version {expected_version} (current version {version})"
+        )
 
 
 @dataclass
@@ -129,6 +238,9 @@ class Artifact:
     content: str
     created_by: str
     created_at: str = field(default_factory=utc_now_iso)
+    execution_id: str | None = None
+    generation: int | None = None
+    revision: int = 1
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -145,12 +257,16 @@ class TicketEvent:
     event_type: EventType
     payload: dict[str, Any] = field(default_factory=dict)
     created_at: str = field(default_factory=utc_now_iso)
+    execution_id: str | None = None
+    generation: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "ticket_id": self.ticket_id,
             "seq": self.seq,
+            "execution_id": self.execution_id,
+            "generation": self.generation,
             "actor_id": self.actor_id,
             "event_type": self.event_type.value,
             "payload": dict(self.payload),
@@ -184,6 +300,12 @@ class Ticket:
     result_summary: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+    submitter_id: str | None = None
+    reviewer_id: str | None = None
+    review_revision: int = 0
+    review_artifact_id: str | None = None
+    accepted_artifact_id: str | None = None
+    review_suspended: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -209,4 +331,10 @@ class Ticket:
             "result_summary": self.result_summary,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "submitter_id": self.submitter_id,
+            "reviewer_id": self.reviewer_id,
+            "review_revision": self.review_revision,
+            "review_artifact_id": self.review_artifact_id,
+            "accepted_artifact_id": self.accepted_artifact_id,
+            "review_suspended": self.review_suspended,
         }
