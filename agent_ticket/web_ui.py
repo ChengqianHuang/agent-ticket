@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import threading
-from importlib.resources import files
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, TYPE_CHECKING
+from importlib.resources import files
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from .models import TERMINAL_STATUSES, ConcurrencyError, ParticipantKind, TicketError, TicketStatus
+from .models import (
+    TERMINAL_STATUSES,
+    ConcurrencyError,
+    ParticipantKind,
+    TicketError,
+    TicketPermissionError,
+    TicketStatus,
+)
 
 if TYPE_CHECKING:
     from .hub import TicketHub
@@ -22,7 +29,6 @@ _BOARD_COLUMNS = (
     ("Waiting for input", (TicketStatus.WAITING_INPUT,)),
     ("Closed", sorted(TERMINAL_STATUSES)),
 )
-
 
 
 def create_http_server(
@@ -70,7 +76,9 @@ def create_http_server(
                 self._send_json(
                     HTTPStatus.OK,
                     {
-                        "columns": [{"title": title, "statuses": statuses} for title, statuses in _BOARD_COLUMNS],
+                        "columns": [
+                            {"title": title, "statuses": statuses} for title, statuses in _BOARD_COLUMNS
+                        ],
                         "status": {status.name: status.value for status in TicketStatus},
                         "terminalStatuses": sorted(TERMINAL_STATUSES),
                         "humanKind": ParticipantKind.HUMAN.value,
@@ -139,6 +147,7 @@ def create_http_server(
                         updated = hub.resolve(
                             ticket_id,
                             actor_id=body["actor_id"],
+                            expected_version=body.get("expected_version"),
                             summary=body.get("summary", "Resolved via Web UI"),
                         )
                         self._send_json(HTTPStatus.OK, {"ticket": updated.to_dict()})
@@ -147,6 +156,7 @@ def create_http_server(
                         updated = hub.request_changes(
                             ticket_id,
                             actor_id=body["actor_id"],
+                            expected_version=body.get("expected_version"),
                             feedback=body.get("feedback", "Changes requested"),
                         )
                         self._send_json(HTTPStatus.OK, {"ticket": updated.to_dict()})
@@ -155,6 +165,7 @@ def create_http_server(
                         updated = hub.cancel(
                             ticket_id,
                             actor_id=body["actor_id"],
+                            expected_version=body.get("expected_version"),
                             reason=body.get("reason", "Cancelled via Web UI"),
                         )
                         self._send_json(HTTPStatus.OK, {"ticket": updated.to_dict()})
@@ -162,6 +173,8 @@ def create_http_server(
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint"})
             except ConcurrencyError as exc:
                 self._send_json(409, {"error": str(exc)})
+            except TicketPermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
             except TicketError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except KeyError as exc:
@@ -184,9 +197,7 @@ def serve_ui(
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}"
     if background:
-        thread = threading.Thread(
-            target=server.serve_forever, name="ticket-web-ui", daemon=True
-        )
+        thread = threading.Thread(target=server.serve_forever, name="ticket-web-ui", daemon=True)
         thread.start()
         return server, url
     print(f"agent-ticket Web UI listening on {url} (Ctrl+C to stop)")
