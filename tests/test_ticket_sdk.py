@@ -103,7 +103,7 @@ class TestTicketSDK(unittest.TestCase):
         finally:
             hub.close()
 
-    def test_cross_process_persistence_and_hitl_resume(self) -> None:
+    def test_reopen_database_and_resume_waiting_ticket(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = str(Path(tmpdir) / "tickets.db")
 
@@ -122,7 +122,7 @@ class TestTicketSDK(unittest.TestCase):
                     else:
                         ctx.fail("Rejected by human")
 
-            # Process 1: create ticket, agent pauses waiting for alice, then shut down
+            # Close the first Hub while the ticket is waiting for Alice.
             hub1 = TicketHub(db_path=db_path)
             register_agents(hub1)
             t = hub1.create_ticket("Deploy", "Deploy v2", created_by="alice", assignee="worker")
@@ -132,7 +132,7 @@ class TestTicketSDK(unittest.TestCase):
             self.assertEqual(paused.waiting_for, "alice")
             hub1.close()
 
-            # Process 2: reopen from same SQLite DB, test wrong actor permission & valid resume
+            # A new Hub in this process registers the handler and receives the reply.
             hub2 = TicketHub(db_path=db_path)
             try:
                 register_agents(hub2)
