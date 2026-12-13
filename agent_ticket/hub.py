@@ -2,82 +2,164 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
+import math
 import threading
-import uuid
+from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any
 
 from .models import (
+    TERMINAL_STATUSES,
+    VALID_TRANSITIONS,
+    Action,
     Artifact,
+    Attempt,
     ConcurrencyError,
+    EscalationError,
     EventType,
+    Execution,
     GuardrailError,
     InvalidTransitionError,
     NotFoundError,
     Participant,
     ParticipantKind,
-    TERMINAL_STATUSES,
+    RetryableError,
     Ticket,
+    TicketError,
     TicketEvent,
     TicketPermissionError,
     TicketStatus,
-    VALID_TRANSITIONS,
+    TicketValidationError,
+    new_id,
+    require_current_turn,
     utc_now_iso,
 )
 from .runtime import LocalRuntime
-from .store import SQLiteTicketStore, TicketStore
+from .store import (
+    AtomicCompletionStore,
+    SQLiteTicketStore,
+    TicketStore,
+    child_completion_payload,
+)
 
 logger = logging.getLogger(__name__)
 
 AgentHandler = Callable[["TicketContext"], Any]
+Policy = Callable[[Action, str, Ticket, str | None], bool]
+
+
+def _validate_limit(name: str, value: int) -> None:
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise TicketValidationError(f"{name} must be a non-negative signed 64-bit integer")
+
+
+def _check_version(ticket: Ticket, expected: int | None) -> None:
+    if expected is None:
+        return
+    if type(expected) is not int or expected < 1:
+        raise ConcurrencyError("expected_version must be a positive integer")
+    if expected != ticket.version:
+        raise ConcurrencyError(f"Expected version {expected}, found {ticket.version}")
 
 
 class TicketContext:
-    """Ergonomic context object passed to registered agent handlers on each turn."""
+    """A handler's turn. Reads stay live, writes require the original owner and version."""
 
     def __init__(
         self,
         hub: TicketHub,
         ticket: Ticket,
         agent_id: str,
+        execution: Execution | None = None,
     ) -> None:
         self._hub = hub
-        self._ticket = ticket
-        self.agent_id = agent_id
+        self._ticket_id = ticket.id
+        self._agent_id = agent_id
+        self._execution = execution
+        self._version = ticket.version
+        self._closed = False
+        self._effect_index = 0
+
+    @property
+    def execution(self) -> Execution | None:
+        """Frozen input boundary for this durable turn, or None for local dispatch."""
+        return self._execution
+
+    @property
+    def execution_id(self) -> str | None:
+        return self._execution.id if self._execution else None
+
+    @property
+    def agent_id(self) -> str:
+        return self._agent_id
 
     @property
     def ticket(self) -> Ticket:
-        """Return the latest persisted snapshot of this ticket."""
-        latest = self._hub.get_ticket(self._ticket.id)
-        if latest is not None:
-            self._ticket = latest
-        return self._ticket
+        """Read the current ticket without advancing this turn's write version."""
+        return self._hub._require_ticket(self._ticket_id)
+
+    def _write_version(self) -> int:
+        if self._closed:
+            raise ConcurrencyError(f"Handler has returned for ticket '{self._ticket_id}'")
+        current = self.ticket
+        require_current_turn(
+            self._ticket_id,
+            self.agent_id,
+            self._version,
+            assignee=current.assignee,
+            version=current.version,
+            status=current.status,
+        )
+        return self._version
 
     @property
     def events(self) -> list[TicketEvent]:
-        return self._hub.list_events(self._ticket.id)
+        return self._hub.list_events(self._ticket_id)
 
     @property
     def artifacts(self) -> list[Artifact]:
-        return self._hub.list_artifacts(self._ticket.id)
+        return self._hub.list_artifacts(self._ticket_id)
 
     @property
     def children(self) -> list[Ticket]:
-        return self._hub.list_tickets(parent_id=self._ticket.id)
+        return self._hub.list_tickets(parent_id=self._ticket_id)
 
     @property
     def last_input(self) -> dict[str, Any] | None:
         """Return the payload of the most recent INPUT_PROVIDED event, if any."""
-        for event in reversed(self.events):
-            if event.event_type == EventType.INPUT_PROVIDED:
-                return dict(event.payload)
-        return None
+        event = self._hub._find_reply(self._ticket_id)
+        return dict(event.payload) if event else None
 
-    def comment(self, text: str) -> TicketEvent:
-        return self._hub.comment(self._ticket.id, actor_id=self.agent_id, text=text)
+    def effect_key(self, name: str) -> str:
+        """Stable across attempts and turns for a named effect on this ticket."""
+        if not isinstance(name, str) or not name.strip():
+            raise TicketValidationError("An effect key must be a non-empty string")
+        return hashlib.sha256(f"{self._ticket_id}\0{name}".encode()).hexdigest()
+
+    def _key(self, key: str | None) -> str | None:
+        if key is not None:
+            if not isinstance(self._hub.store, SQLiteTicketStore):
+                raise TicketError("Keyed effects require SQLite")
+            return self.effect_key(key)
+        if self.execution is None:
+            return None
+        self._effect_index += 1
+        return f"{self.execution.id}:{self._effect_index}"
+
+    def comment(self, text: str, *, key: str | None = None) -> TicketEvent:
+        return self._hub.comment(
+            self._ticket_id,
+            actor_id=self.agent_id,
+            text=text,
+            _turn_version=self._write_version(),
+            _effect_key=self._key(key),
+            _execution=self.execution,
+        )
 
     def spawn(
         self,
@@ -88,9 +170,10 @@ class TicketContext:
         context: dict[str, Any] | None = None,
         ttl_seconds: int | None = None,
         wake_parent_on_done: bool = True,
+        key: str | None = None,
     ) -> Ticket:
         return self._hub.spawn_subticket(
-            self._ticket.id,
+            self._ticket_id,
             title=title,
             goal=goal,
             created_by=self.agent_id,
@@ -98,13 +181,30 @@ class TicketContext:
             context=context,
             ttl_seconds=ttl_seconds,
             wake_parent_on_done=wake_parent_on_done,
+            _turn_version=self._write_version(),
+            _effect_key=self._key(key),
+            _execution=self.execution,
         )
 
+    def wait_for_children(self, *child_ids: str) -> list[Ticket] | None:
+        """Return terminal snapshots, or None to yield by returning from the handler."""
+        children = {c.id: c for c in self.children}
+        if any(key not in children for key in child_ids):
+            raise NotFoundError("Each requested child must belong to this ticket")
+        selected = [children[key] for key in child_ids] if child_ids else list(children.values())
+        pending = [child for child in selected if child.status not in TERMINAL_STATUSES]
+        if any(not child.wake_parent_on_done for child in pending):
+            raise GuardrailError("Waiting requires child completion notifications")
+        return None if pending else selected
+
     def assign(self, assignee_id: str) -> Ticket:
-        self._ticket = self._hub.assign(
-            self._ticket.id, assignee_id=assignee_id, actor_id=self.agent_id
+        return self._hub.assign(
+            self._ticket_id,
+            assignee_id=assignee_id,
+            actor_id=self.agent_id,
+            expected_version=self._write_version(),
+            _execution=self.execution,
         )
-        return self._ticket
 
     def request_input(
         self,
@@ -113,14 +213,15 @@ class TicketContext:
         target_id: str,
         metadata: dict[str, Any] | None = None,
     ) -> Ticket:
-        self._ticket = self._hub.request_input(
-            self._ticket.id,
+        return self._hub.request_input(
+            self._ticket_id,
             actor_id=self.agent_id,
             prompt=prompt,
             target_id=target_id,
             metadata=metadata,
+            expected_version=self._write_version(),
+            _execution=self.execution,
         )
-        return self._ticket
 
     def add_artifact(
         self,
@@ -128,35 +229,59 @@ class TicketContext:
         content: str,
         *,
         mime_type: str = "text/markdown",
+        key: str | None = None,
     ) -> Artifact:
         return self._hub.add_artifact(
-            self._ticket.id,
+            self._ticket_id,
             actor_id=self.agent_id,
             name=name,
             content=content,
             mime_type=mime_type,
+            _turn_version=self._write_version(),
+            _effect_key=self._key(key),
+            _execution=self.execution,
         )
 
-    def submit_review(self, summary: str, *, reviewer_id: str | None = None) -> Ticket:
-        self._ticket = self._hub.submit_review(
-            self._ticket.id,
+    def submit_review(
+        self, summary: str, *, reviewer_id: str | None = None, artifact_id: str | None = None
+    ) -> Ticket:
+        return self._hub.submit_review(
+            self._ticket_id,
             actor_id=self.agent_id,
             summary=summary,
             reviewer_id=reviewer_id,
+            artifact_id=artifact_id,
+            expected_version=self._write_version(),
+            _execution=self.execution,
         )
-        return self._ticket
+
+    def request_changes(self, feedback: str, *, assignee_id: str | None = None) -> Ticket:
+        return self._hub.request_changes(
+            self._ticket_id,
+            actor_id=self.agent_id,
+            feedback=feedback,
+            assignee_id=assignee_id,
+            expected_version=self._write_version(),
+            _execution=self.execution,
+        )
 
     def resolve(self, summary: str) -> Ticket:
-        self._ticket = self._hub.resolve(
-            self._ticket.id, actor_id=self.agent_id, summary=summary
+        return self._hub.resolve(
+            self._ticket_id,
+            actor_id=self.agent_id,
+            summary=summary,
+            expected_version=self._write_version(),
+            _execution=self.execution,
         )
-        return self._ticket
 
     def fail(self, reason: str) -> Ticket:
-        self._ticket = self._hub.fail(
-            self._ticket.id, actor_id=self.agent_id, reason=reason
+        return self._hub.fail(
+            self._ticket_id,
+            actor_id=self.agent_id,
+            reason=reason,
+            expected_version=self._write_version(),
+            _execution=self.execution,
         )
-        return self._ticket
 
 
 class TicketHub:
@@ -172,8 +297,48 @@ class TicketHub:
         default_max_hops: int = 5,
         default_escalation_target: str | None = None,
         max_workers: int = 4,
+        require_atomic_completion: bool = False,
+        durable: bool | None = None,
+        lease_seconds: float = 30,
+        max_attempts: int = 3,
+        retry_delay: float = 1,
+        policy: Policy | None = None,
     ) -> None:
-        self.store: TicketStore = store or SQLiteTicketStore(db_path)
+        for name, value in (("lease_seconds", lease_seconds), ("retry_delay", retry_delay)):
+            if (
+                type(value) not in (int, float)
+                or not 0 <= value <= threading.TIMEOUT_MAX
+                or not math.isfinite(value)
+            ):
+                raise TicketValidationError(f"Invalid {name}")
+        if lease_seconds <= 0 or type(max_attempts) is not int or not 1 <= max_attempts <= 2**63 - 1:
+            raise TicketValidationError("lease_seconds and max_attempts must be positive")
+        self._policy = policy
+        self._lease_seconds = lease_seconds
+        self._max_attempts = max_attempts
+        self._retry_delay = retry_delay
+        self._worker_id = new_id("worker")
+        self._lifecycle = threading.Condition()
+        self._closing = False
+        self._active_calls = 0
+        self._handling = threading.local()
+        _validate_limit("default_max_depth", default_max_depth)
+        _validate_limit("default_max_hops", default_max_hops)
+        if type(max_workers) is not int or max_workers < 1:
+            raise TicketValidationError("max_workers must be a positive integer")
+        if durable is not None and type(durable) is not bool:
+            raise TicketValidationError("durable must be a boolean or None")
+        self.store: TicketStore = (
+            store if store is not None else SQLiteTicketStore(db_path, durable=durable)
+        )
+        self._queue = (
+            self.store if isinstance(self.store, SQLiteTicketStore) and self.store.durable else None
+        )
+        self.durable = self._queue is not None
+        if durable is not None and durable != self.durable:
+            raise TypeError("Configure durable mode on the supplied SQLiteTicketStore")
+        if require_atomic_completion and not isinstance(self.store, AtomicCompletionStore):
+            raise TypeError("require_atomic_completion needs an AtomicCompletionStore")
         self.auto_dispatch = auto_dispatch
         self.default_max_depth = default_max_depth
         self.default_max_hops = default_max_hops
