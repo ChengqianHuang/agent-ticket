@@ -378,8 +378,14 @@ class TicketHub:
         skills: list[str] | None = None,
     ) -> Participant:
         if handler is not None:
-            for fn in (handler, getattr(handler, "__call__", None)):
-                if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+            if not callable(handler):
+                raise TypeError("Agent handlers must be callable")
+            for fn in (handler, handler.__call__):
+                if (
+                    inspect.iscoroutinefunction(fn)
+                    or inspect.isasyncgenfunction(fn)
+                    or inspect.isgeneratorfunction(fn)
+                ):
                     raise TypeError("Agent handlers must be synchronous functions")
         participant = Participant(
             id=participant_id,
@@ -427,6 +433,15 @@ class TicketHub:
     # ------------------------------------------------------------------
     # Symmetric ticket operations
     # ------------------------------------------------------------------
+    def _turn_options(self, version: int | None, key: str | None) -> dict[str, Any]:
+        # Older stores support versioned transitions only. Keep their call signatures intact.
+        if version is None or not getattr(self.store, "supports_turn_checks", False):
+            return {}
+        options: dict[str, Any] = {"turn_version": version}
+        if key is not None:
+            options["effect_key"] = key
+        return options
+
     def create_ticket(
         self,
         title: str,
@@ -441,39 +456,50 @@ class TicketHub:
         ttl_seconds: int | None = None,
         escalation_target: str | None = None,
         wake_parent_on_done: bool = True,
+        _effect_key: str | None = None,
+        _turn_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(created_by)
         if assignee is not None:
             self._require_participant(assignee)
 
-        depth = 0
-        eff_max_depth = self.default_max_depth if max_depth is None else max_depth
-        eff_max_hops = self.default_max_hops if max_hops is None else max_hops
-        eff_escalation = escalation_target or self.default_escalation_target
+        if type(wake_parent_on_done) is not bool:
+            raise TicketValidationError("wake_parent_on_done must be a boolean")
+        if ttl_seconds is not None:
+            _validate_limit("ttl_seconds", ttl_seconds)
 
-        if parent_id is not None:
-            parent = self._require_ticket(parent_id)
-            depth = parent.depth + 1
-            eff_max_depth = parent.max_depth if max_depth is None else max_depth
-            eff_max_hops = parent.max_hops if max_hops is None else max_hops
+        parent = self._require_ticket(parent_id) if parent_id is not None else None
+        depth = parent.depth + 1 if parent else 0
+        depth_limit = parent.max_depth if parent else self.default_max_depth
+        hop_limit = parent.max_hops if parent else self.default_max_hops
+        eff_max_depth = depth_limit if max_depth is None else max_depth
+        eff_max_hops = hop_limit if max_hops is None else max_hops
+        _validate_limit("max_depth", eff_max_depth)
+        _validate_limit("max_hops", eff_max_hops)
+        if parent is not None:
+            if eff_max_depth > depth_limit:
+                raise GuardrailError(f"Child max_depth cannot exceed parent limit {depth_limit}")
+            if eff_max_hops > hop_limit:
+                raise GuardrailError(f"Child max_hops cannot exceed parent limit {hop_limit}")
             if depth > eff_max_depth:
                 raise GuardrailError(
-                    f"Sub-ticket depth {depth} exceeds max_depth={eff_max_depth} "
-                    f"for parent '{parent_id}'"
+                    f"Sub-ticket depth {depth} exceeds max_depth={eff_max_depth} for parent '{parent_id}'"
                 )
-            eff_escalation = (
-                escalation_target
-                or parent.escalation_target
-                or self.default_escalation_target
-            )
+        eff_escalation = (
+            escalation_target
+            or (parent.escalation_target if parent else None)
+            or self.default_escalation_target
+        )
 
         now = datetime.now(timezone.utc)
-        expires_at = (
-            (now + timedelta(seconds=ttl_seconds)).isoformat()
-            if ttl_seconds is not None
-            else None
-        )
-        ticket_id = f"tkt_{uuid.uuid4().hex[:8]}"
+        expires_at = None
+        if ttl_seconds is not None:
+            try:
+                expires_at = (now + timedelta(seconds=ttl_seconds)).isoformat()
+            except OverflowError as exc:
+                raise TicketValidationError("ttl_seconds exceeds the supported date range") from exc
+        ticket_id = new_id("tkt")
         ticket = Ticket(
             id=ticket_id,
             parent_id=parent_id,
@@ -495,7 +521,9 @@ class TicketHub:
             updated_at=now.isoformat(),
         )
         event = TicketEvent(
-            id=f"evt_{uuid.uuid4().hex[:12]}",
+            id=new_id("evt"),
+            execution_id=_execution.id if _execution else None,
+            generation=_execution.generation if _execution else None,
             ticket_id=ticket_id,
             seq=1,
             actor_id=created_by,
@@ -508,7 +536,9 @@ class TicketHub:
             },
             created_at=now.isoformat(),
         )
-        created = self.store.create_ticket(ticket, event)
+        created = self.store.create_ticket(ticket, event, **self._turn_options(_turn_version, _effect_key))
+        if created.id != ticket.id:
+            return created
         self._notify_ticket_update()
         if assignee is not None:
             self._maybe_dispatch(created.id)
@@ -525,6 +555,9 @@ class TicketHub:
         context: dict[str, Any] | None = None,
         ttl_seconds: int | None = None,
         wake_parent_on_done: bool = True,
+        _effect_key: str | None = None,
+        _turn_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         return self.create_ticket(
             title=title,
@@ -535,6 +568,9 @@ class TicketHub:
             context=context,
             ttl_seconds=ttl_seconds,
             wake_parent_on_done=wake_parent_on_done,
+            _turn_version=_turn_version,
+            _effect_key=_effect_key,
+            _execution=_execution,
         )
 
     def get_ticket(self, ticket_id: str) -> Ticket | None:
@@ -564,11 +600,32 @@ class TicketHub:
     def list_inbox(self, participant_id: str) -> list[Ticket]:
         return self.store.list_inbox(participant_id)
 
-    def list_events(self, ticket_id: str) -> list[TicketEvent]:
-        return self.store.list_events(ticket_id)
+    def list_events(
+        self, ticket_id: str, *, after_seq: int = 0, limit: int | None = None
+    ) -> list[TicketEvent]:
+        _validate_limit("after_seq", after_seq)
+        if limit is not None:
+            _validate_limit("limit", limit)
+        if isinstance(self.store, SQLiteTicketStore):
+            return self.store.list_events(ticket_id, after_seq=after_seq, limit=limit)
+        return [e for e in self.store.list_events(ticket_id) if e.seq > after_seq][:limit]
+
+    def _find_reply(self, ticket_id: str, version: int | None = None) -> TicketEvent | None:
+        if isinstance(self.store, SQLiteTicketStore):
+            return self.store.find_reply(ticket_id, version)
+        for event in reversed(self.list_events(ticket_id)):
+            if event.event_type == EventType.INPUT_PROVIDED and (
+                version is None or event.payload.get("request_version") == version
+            ):
+                return event
+        return None
 
     def list_artifacts(self, ticket_id: str) -> list[Artifact]:
         return self.store.list_artifacts(ticket_id)
+
+    def _authorize(self, action: Action, actor: str, ticket: Ticket, target: str | None = None) -> None:
+        if self._policy is not None and self._policy(action, actor, deepcopy(ticket), target) is not True:
+            raise TicketPermissionError(f"Actor '{actor}' cannot {action.value} ticket '{ticket.id}'")
 
     def _transition(
         self,
@@ -579,20 +636,26 @@ class TicketHub:
         event_type: EventType,
         payload: dict[str, Any] | None = None,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
         **updates: Any,
     ) -> Ticket:
-        if expected_version is not None and expected_version != ticket.version:
-            raise ConcurrencyError(f"Expected version {expected_version}, found {ticket.version}")
-        if new_status != ticket.status:
-            allowed = VALID_TRANSITIONS[ticket.status]
-            if new_status not in allowed:
-                raise InvalidTransitionError(
-                    f"Cannot transition ticket '{ticket.id}' from "
-                    f"'{ticket.status.value}' to '{new_status.value}'"
-                )
+        _check_version(ticket, expected_version)
+        reassignment = (
+            event_type == EventType.ASSIGNED
+            and new_status == ticket.status
+            and ticket.status
+            in (TicketStatus.IN_PROGRESS, TicketStatus.WAITING_INPUT, TicketStatus.IN_REVIEW)
+        )
+        if not reassignment and new_status not in VALID_TRANSITIONS[ticket.status]:
+            raise InvalidTransitionError(
+                f"Cannot transition ticket '{ticket.id}' from "
+                f"'{ticket.status.value}' to '{new_status.value}'"
+            )
         updated = replace(ticket, status=new_status, **updates)
         event = TicketEvent(
-            id=f"evt_{uuid.uuid4().hex[:12]}",
+            id=new_id("evt"),
+            execution_id=_execution.id if _execution else None,
+            generation=_execution.generation if _execution else None,
             ticket_id=ticket.id,
             seq=0,
             actor_id=actor_id,
@@ -600,22 +663,28 @@ class TicketHub:
             payload=dict(payload or {}),
             created_at=utc_now_iso(),
         )
-        saved = self.store.update_ticket(
-            updated,
-            expected_version=ticket.version,
-            event=event,
-        )
+        if new_status in TERMINAL_STATUSES and isinstance(self.store, AtomicCompletionStore):
+            result = self.store.complete_ticket(updated, expected_version=ticket.version, event=event)
+            self._notify_ticket_update()
+            if result.parent_to_dispatch is not None:
+                self._maybe_dispatch(result.parent_to_dispatch)
+            return result.ticket
+
+        saved = self.store.update_ticket(updated, expected_version=ticket.version, event=event)
         self._notify_ticket_update()
+        if new_status in TERMINAL_STATUSES:
+            self._notify_parent_legacy(saved)
         return saved
 
     def claim(self, ticket_id: str, *, actor_id: str, expected_version: int | None = None) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
+        self._authorize(Action.CLAIM, actor_id, ticket, actor_id)
         if ticket.status != TicketStatus.OPEN:
             raise InvalidTransitionError(
                 f"Only OPEN tickets can be claimed; current status is '{ticket.status.value}'"
             )
-        return self._transition(
+        saved = self._transition(
             ticket,
             TicketStatus.IN_PROGRESS,
             actor_id=actor_id,
@@ -624,6 +693,9 @@ class TicketHub:
             expected_version=expected_version,
             assignee=actor_id,
         )
+        if self.durable:
+            self._maybe_dispatch(ticket_id)
+        return saved
 
     def assign(
         self,
@@ -632,10 +704,12 @@ class TicketHub:
         assignee_id: str,
         actor_id: str,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         self._require_participant(assignee_id)
         ticket = self._require_ticket(ticket_id)
+        self._authorize(Action.ASSIGN, actor_id, ticket, assignee_id)
         if ticket.status in TERMINAL_STATUSES:
             raise InvalidTransitionError(
                 f"Cannot reassign terminal ticket '{ticket_id}' ({ticket.status.value})"
@@ -643,18 +717,18 @@ class TicketHub:
 
         next_hops = ticket.hops + 1
         if next_hops > ticket.max_hops:
+            _check_version(ticket, expected_version)
+            if ticket.status == TicketStatus.WAITING_INPUT:
+                raise GuardrailError("Handoff limit exceeded during a pending input request")
             return self.escalate(
                 ticket_id,
                 actor_id=actor_id,
                 reason=f"Max handoff hops ({ticket.max_hops}) exceeded when assigning to '{assignee_id}'",
-                expected_version=expected_version,
+                expected_version=ticket.version,
+                _execution=_execution,
             )
 
-        next_status = (
-            TicketStatus.IN_PROGRESS
-            if ticket.status == TicketStatus.OPEN
-            else ticket.status
-        )
+        next_status = TicketStatus.IN_PROGRESS if ticket.status == TicketStatus.OPEN else ticket.status
         saved = self._transition(
             ticket,
             next_status,
@@ -666,8 +740,12 @@ class TicketHub:
                 "hops": next_hops,
             },
             expected_version=expected_version,
+            _execution=_execution,
             assignee=assignee_id,
             hops=next_hops,
+            reviewer_id=assignee_id
+            if ticket.status == TicketStatus.IN_REVIEW or ticket.review_suspended
+            else ticket.reviewer_id,
         )
         if saved.status != TicketStatus.WAITING_INPUT:
             self._maybe_dispatch(saved.id)
@@ -681,19 +759,23 @@ class TicketHub:
         reason: str,
         target_id: str | None = None,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         ticket = self._require_ticket(ticket_id)
-        if ticket.status in TERMINAL_STATUSES:
+        _check_version(ticket, expected_version)
+        if ticket.status not in (TicketStatus.OPEN, TicketStatus.IN_PROGRESS):
             raise InvalidTransitionError(
-                f"Cannot escalate terminal ticket '{ticket_id}' ({ticket.status.value})"
+                f"Cannot escalate ticket '{ticket_id}' from '{ticket.status.value}'"
             )
         target = target_id or ticket.escalation_target or self.default_escalation_target
+        self._authorize(Action.ESCALATE, actor_id, ticket, target)
         if target is None:
             raise GuardrailError(
                 f"Guardrail triggered for '{ticket_id}' ({reason}), "
                 "and no escalation_target human is configured"
             )
-        self._require_participant(target)
+        if self._require_participant(target).kind != ParticipantKind.HUMAN:
+            raise GuardrailError(f"Escalation target '{target}' must be human")
         return self._transition(
             ticket,
             TicketStatus.WAITING_INPUT,
@@ -701,17 +783,31 @@ class TicketHub:
             event_type=EventType.ESCALATED,
             payload={"reason": reason, "escalated_to": target},
             expected_version=expected_version,
+            _execution=_execution,
             waiting_for=target,
             pending_prompt=f"[ESCALATED] {reason}",
         )
 
-    def comment(self, ticket_id: str, *, actor_id: str, text: str) -> TicketEvent:
+    def comment(
+        self,
+        ticket_id: str,
+        *,
+        actor_id: str,
+        text: str,
+        _effect_key: str | None = None,
+        _turn_version: int | None = None,
+        _execution: Execution | None = None,
+    ) -> TicketEvent:
         self._require_participant(actor_id)
+        options: dict[str, Any] = self._turn_options(_turn_version, _effect_key)
+        if _execution is not None:
+            options.update(execution_id=_execution.id, generation=_execution.generation)
         return self.store.append_event(
             ticket_id,
             actor_id=actor_id,
             event_type=EventType.COMMENT,
             payload={"text": text},
+            **options,
         )
 
     def request_input(
@@ -723,10 +819,12 @@ class TicketHub:
         target_id: str,
         metadata: dict[str, Any] | None = None,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         self._require_participant(target_id)
         ticket = self._require_ticket(ticket_id)
+        self._authorize(Action.REQUEST_INPUT, actor_id, ticket, target_id)
         return self._transition(
             ticket,
             TicketStatus.WAITING_INPUT,
@@ -738,6 +836,8 @@ class TicketHub:
                 "metadata": dict(metadata or {}),
             },
             expected_version=expected_version,
+            _execution=_execution,
+            review_suspended=ticket.status == TicketStatus.IN_REVIEW,
             waiting_for=target_id,
             pending_prompt=prompt,
         )
@@ -753,20 +853,27 @@ class TicketHub:
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
+        self._authorize(Action.PROVIDE_INPUT, actor_id, ticket, None)
+        if approved is not None and type(approved) is not bool:
+            raise TicketValidationError("approved must be a boolean or None")
+        if not isinstance(reply, str):
+            raise TicketValidationError("reply must be a string")
         payload: dict[str, Any] = {"reply": reply, "request_version": expected_version}
         if approved is not None:
             payload["approved"] = approved
 
         def replay_or_conflict() -> Ticket:
-            for event in reversed(self.list_events(ticket_id)):
-                if (event.event_type == EventType.INPUT_PROVIDED
-                        and event.payload.get("request_version") == expected_version):
-                    if event.actor_id == actor_id and event.payload == payload:
-                        return self._require_ticket(ticket_id)
-                    break
+            event = self._find_reply(ticket_id, expected_version)
+            if (
+                event is not None
+                and event.actor_id == actor_id
+                and event.payload.get("approved") is approved
+                and event.payload == payload
+            ):
+                return self._require_ticket(ticket_id)
             raise ConcurrencyError(f"Reply conflicts with ticket '{ticket_id}' version {expected_version}")
 
-        if type(expected_version) is not int or expected_version < 1:
+        if type(expected_version) is not int or not 1 <= expected_version < 2**63:
             raise ConcurrencyError("expected_version must be a positive integer")
         if ticket.version != expected_version:
             return replay_or_conflict()
@@ -779,13 +886,18 @@ class TicketHub:
                 f"Ticket '{ticket_id}' is waiting for '{ticket.waiting_for}', not '{actor_id}'"
             )
 
+        expires_at = ticket.expires_at
+        if expires_at is not None and expires_at <= utc_now_iso():
+            expires_at = None
         try:
             saved = self._transition(
                 ticket,
-                TicketStatus.IN_PROGRESS,
+                TicketStatus.IN_REVIEW if ticket.review_suspended else TicketStatus.IN_PROGRESS,
+                review_suspended=False,
                 actor_id=actor_id,
                 event_type=EventType.INPUT_PROVIDED,
                 payload=payload,
+                expires_at=expires_at,
                 expected_version=expected_version,
                 waiting_for=None,
                 pending_prompt=None,
@@ -803,10 +915,15 @@ class TicketHub:
         name: str,
         content: str,
         mime_type: str = "text/markdown",
+        _effect_key: str | None = None,
+        _turn_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Artifact:
         self._require_participant(actor_id)
         artifact = Artifact(
-            id=f"art_{uuid.uuid4().hex[:10]}",
+            id=new_id("art"),
+            execution_id=_execution.id if _execution else None,
+            generation=_execution.generation if _execution else None,
             ticket_id=ticket_id,
             name=name,
             mime_type=mime_type,
@@ -814,14 +931,16 @@ class TicketHub:
             created_by=actor_id,
         )
         event = TicketEvent(
-            id=f"evt_{uuid.uuid4().hex[:12]}",
+            id=new_id("evt"),
+            execution_id=_execution.id if _execution else None,
+            generation=_execution.generation if _execution else None,
             ticket_id=ticket_id,
             seq=0,
             actor_id=actor_id,
             event_type=EventType.ARTIFACT_ADDED,
             payload={"artifact_id": artifact.id, "name": name, "mime_type": mime_type},
         )
-        saved = self.store.add_artifact(artifact, event)
+        saved = self.store.add_artifact(artifact, event, **self._turn_options(_turn_version, _effect_key))
         self._notify_ticket_update()
         return saved
 
@@ -832,13 +951,21 @@ class TicketHub:
         actor_id: str,
         summary: str,
         reviewer_id: str | None = None,
+        artifact_id: str | None = None,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         if reviewer_id is not None:
             self._require_participant(reviewer_id)
         ticket = self._require_ticket(ticket_id)
+        self._authorize(Action.SUBMIT_REVIEW, actor_id, ticket, reviewer_id)
         next_assignee = reviewer_id or ticket.assignee
+        artifacts = self.list_artifacts(ticket_id)
+        if artifact_id is None and artifacts:
+            artifact_id = artifacts[-1].id
+        if artifact_id is not None and not any(a.id == artifact_id for a in artifacts):
+            raise NotFoundError("Review artifact must belong to this ticket")
         saved = self._transition(
             ticket,
             TicketStatus.IN_REVIEW,
@@ -849,9 +976,18 @@ class TicketHub:
                 "to": TicketStatus.IN_REVIEW.value,
                 "summary": summary,
                 "reviewer_id": next_assignee,
+                "reviewer_requested": reviewer_id is not None,
+                "submitter_id": actor_id,
+                "artifact_id": artifact_id,
+                "review_revision": ticket.review_revision + 1,
             },
             expected_version=expected_version,
+            _execution=_execution,
             assignee=next_assignee,
+            submitter_id=actor_id,
+            reviewer_id=reviewer_id,
+            review_revision=ticket.review_revision + 1,
+            review_artifact_id=artifact_id,
             result_summary=summary,
         )
         if reviewer_id is not None:
@@ -866,14 +1002,16 @@ class TicketHub:
         feedback: str,
         assignee_id: str | None = None,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
         if ticket.status != TicketStatus.IN_REVIEW:
-            raise InvalidTransitionError(
-                f"Ticket '{ticket_id}' must be in_review to request changes"
-            )
-        target = assignee_id or ticket.assignee
+            raise InvalidTransitionError(f"Ticket '{ticket_id}' must be in_review to request changes")
+        if ticket.review_artifact_id and expected_version is None:
+            raise ConcurrencyError("Requesting changes requires the displayed review version")
+        target = assignee_id or ticket.submitter_id or ticket.assignee
+        self._authorize(Action.REQUEST_CHANGES, actor_id, ticket, target)
         if target is not None:
             self._require_participant(target)
         saved = self._transition(
@@ -885,8 +1023,12 @@ class TicketHub:
                 "from": ticket.status.value,
                 "to": TicketStatus.IN_PROGRESS.value,
                 "feedback": feedback,
+                "assignee": target,
+                "review_revision": ticket.review_revision,
+                "artifact_id": ticket.review_artifact_id,
             },
             expected_version=expected_version,
+            _execution=_execution,
             assignee=target,
         )
         self._maybe_dispatch(saved.id)
@@ -899,10 +1041,17 @@ class TicketHub:
         actor_id: str,
         summary: str,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
-        saved = self._transition(
+        self._authorize(Action.RESOLVE, actor_id, ticket, None)
+        if ticket.review_artifact_id and ticket.status not in TERMINAL_STATUSES:
+            if ticket.status != TicketStatus.IN_REVIEW:
+                raise InvalidTransitionError("Resubmit the revised artifact before acceptance")
+            if expected_version is None:
+                raise ConcurrencyError("Artifact acceptance requires the displayed review version")
+        return self._transition(
             ticket,
             TicketStatus.DONE,
             actor_id=actor_id,
@@ -911,14 +1060,16 @@ class TicketHub:
                 "from": ticket.status.value,
                 "to": TicketStatus.DONE.value,
                 "summary": summary,
+                "accepted_artifact_id": ticket.review_artifact_id,
+                "review_revision": ticket.review_revision,
             },
             expected_version=expected_version,
+            _execution=_execution,
             waiting_for=None,
             pending_prompt=None,
             result_summary=summary,
+            accepted_artifact_id=ticket.review_artifact_id,
         )
-        self._wake_parent_if_needed(saved)
-        return saved
 
     def fail(
         self,
@@ -927,10 +1078,12 @@ class TicketHub:
         actor_id: str,
         reason: str,
         expected_version: int | None = None,
+        _execution: Execution | None = None,
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
-        saved = self._transition(
+        self._authorize(Action.FAIL, actor_id, ticket, None)
+        return self._transition(
             ticket,
             TicketStatus.FAILED,
             actor_id=actor_id,
@@ -941,12 +1094,11 @@ class TicketHub:
                 "reason": reason,
             },
             expected_version=expected_version,
+            _execution=_execution,
             waiting_for=None,
             pending_prompt=None,
             result_summary=reason,
         )
-        self._wake_parent_if_needed(saved)
-        return saved
 
     def cancel(
         self,
@@ -958,7 +1110,8 @@ class TicketHub:
     ) -> Ticket:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
-        saved = self._transition(
+        self._authorize(Action.CANCEL, actor_id, ticket, None)
+        return self._transition(
             ticket,
             TicketStatus.CANCELLED,
             actor_id=actor_id,
@@ -973,11 +1126,10 @@ class TicketHub:
             pending_prompt=None,
             result_summary=reason,
         )
-        self._wake_parent_if_needed(saved)
-        return saved
 
     def check_expired_tickets(self, *, actor_id: str = "system") -> list[Ticket]:
-        """Escalate tickets whose SLA ttl_seconds has elapsed."""
+        """Scan overdue tickets. EscalationError contains failed and successful outcomes."""
+        failures: dict[str, TicketError] = {}
         now_iso = utc_now_iso()
         escalated: list[Ticket] = []
         for ticket in self.store.list_expired_tickets(now_iso):
@@ -989,8 +1141,13 @@ class TicketHub:
                     expected_version=ticket.version,
                 )
                 escalated.append(updated)
-            except (ConcurrencyError, InvalidTransitionError, GuardrailError):
+            except ConcurrencyError:
+                # Another command changed this snapshot. Re-evaluate on the next scan.
                 continue
+            except (InvalidTransitionError, GuardrailError, NotFoundError, TicketPermissionError) as exc:
+                failures[ticket.id] = exc
+        if failures:
+            raise EscalationError(failures, escalated)
         return escalated
 
     # ------------------------------------------------------------------
@@ -1005,7 +1162,8 @@ class TicketHub:
         if ticket.assignee in self._handlers:
             self._runtime.schedule(ticket_id)
 
-    def _wake_parent_if_needed(self, child: Ticket) -> None:
+    def _notify_parent_legacy(self, child: Ticket) -> None:
+        """Best-effort notification for stores without atomic completion."""
         if not child.wake_parent_on_done or child.parent_id is None:
             return
         parent = self.store.get_ticket(child.parent_id)
@@ -1015,19 +1173,99 @@ class TicketHub:
             parent.id,
             actor_id=child.assignee or child.created_by,
             event_type=EventType.CHILD_COMPLETED,
-            payload={
-                "child_id": child.id,
-                "child_title": child.title,
-                "child_status": child.status.value,
-                "result_summary": child.result_summary,
-            },
+            payload=child_completion_payload(child),
         )
         self._notify_ticket_update()
         if parent.status != TicketStatus.WAITING_INPUT:
             self._maybe_dispatch(parent.id)
 
+    def _durable_store(self) -> SQLiteTicketStore:
+        if self._queue is None:
+            raise TicketError("This operation requires durable SQLite scheduling")
+        return self._queue
+
+    def list_executions(self, ticket_id: str | None = None) -> list[Execution]:
+        return self._durable_store().list_executions(ticket_id)
+
+    def list_attempts(self, execution_id: str) -> list[Attempt]:
+        return self._durable_store().list_attempts(execution_id)
+
+    def resume_ticket(self, ticket_id: str, *, actor_id: str, expected_version: int) -> TicketEvent:
+        """Explicitly request work for a runnable ticket, including a migrated one."""
+        self._require_participant(actor_id)
+        self._authorize(Action.RESUME, actor_id, self._require_ticket(ticket_id))
+        if type(expected_version) is not int or not 1 <= expected_version < 2**63:
+            raise ConcurrencyError("expected_version must be a positive integer")
+        event = self._durable_store().resume_ticket(ticket_id, actor_id, expected_version)
+        self._maybe_dispatch(ticket_id)
+        return event
+
+    def run_pending(self) -> int:
+        """Process one ready snapshot. Call again after new events or retry deadlines."""
+        with self._lifecycle:
+            if self._closing:
+                return 0
+            ready = self._durable_store().pending_executions()
+        return sum(self._run_execution(candidate) for candidate in ready)
+
+    def _run_execution(self, candidate: Execution) -> bool:
+        handler = self._handlers.get(candidate.assignee)
+        if handler is None:
+            return False
+        store = self._durable_store()
+        with self._lifecycle:
+            if self._closing:
+                return False
+            if self._policy is not None:
+                snapshot = self._require_ticket(candidate.ticket_id)
+                self._authorize(Action.CLAIM, candidate.assignee, snapshot, candidate.assignee)
+            started = store.start_execution(
+                candidate,
+                worker_id=self._worker_id,
+                lease_seconds=self._lease_seconds,
+                max_attempts=self._max_attempts,
+            )
+            if started is None:
+                return False
+            self._active_calls += 1
+        execution, ticket = started
+        stop = threading.Event()
+
+        def maintain_lease() -> None:
+            while not stop.wait(self._lease_seconds / 3):
+                try:
+                    if not store.renew_execution(execution, self._lease_seconds):
+                        return
+                except Exception:
+                    logger.exception("Could not renew execution %s", execution.id)
+                    return
+
+        renewer = threading.Thread(target=maintain_lease, daemon=True, name="ticket-lease")
+        try:
+            renewer.start()
+            self._notify_ticket_update()
+            self._invoke_handler(handler, ticket, execution)
+            if self.auto_dispatch and store.pending_executions(ticket.id):
+                self._maybe_dispatch(ticket.id)
+            return True
+        finally:
+            stop.set()
+            if renewer.ident is not None:
+                renewer.join()
+            with self._lifecycle:
+                self._active_calls -= 1
+                self._lifecycle.notify_all()
+
     def process_ticket(self, ticket_id: str) -> None:
-        """Execute one turn for the ticket's currently assigned agent handler."""
+        """In durable mode only a committed request can start a turn."""
+        if self._queue is not None:
+            with self._lifecycle:
+                if self._closing:
+                    return
+                ready = self._queue.pending_executions(ticket_id)
+            if ready:
+                self._run_execution(ready[0])
+            return
         ticket = self.store.get_ticket(ticket_id)
         if ticket is None or ticket.assignee is None:
             return
@@ -1047,26 +1285,46 @@ class TicketHub:
             except (ConcurrencyError, InvalidTransitionError):
                 return
 
-        ctx = TicketContext(self, ticket, agent_id=ticket.assignee)
+        self._invoke_handler(handler, ticket)
+
+    def _invoke_handler(
+        self, handler: AgentHandler, ticket: Ticket, execution: Execution | None = None
+    ) -> None:
+        assert ticket.assignee is not None
+        ctx = TicketContext(self, ticket, agent_id=ticket.assignee, execution=execution)
+        error = None
+        previous = getattr(self._handling, "active", False)
+        self._handling.active = True
         try:
             result = handler(ctx)
-            if inspect.isawaitable(result) or inspect.isasyncgen(result):
-                if inspect.iscoroutine(result):
+            if inspect.isawaitable(result) or inspect.isasyncgen(result) or inspect.isgenerator(result):
+                if inspect.iscoroutine(result) or inspect.isgenerator(result):
                     result.close()
                 raise TypeError("Agent handlers must complete synchronously")
+        except (TicketPermissionError, ConcurrencyError) as exc:
+            # A rejected command must not turn into an implicit ticket failure.
+            logger.exception("Rejected operation by agent '%s' on '%s'", ticket.assignee, ticket.id)
+            error = str(exc)
         except Exception as exc:
+            if (
+                isinstance(exc, RetryableError)
+                and execution is not None
+                and self._durable_store().retry_execution(execution, str(exc), self._retry_delay)
+            ):
+                return
             logger.exception("Agent '%s' failed on ticket '%s'", ticket.assignee, ticket.id)
-            latest = self.store.get_ticket(ticket.id)
-            if latest is not None and latest.status not in TERMINAL_STATUSES:
-                try:
-                    self.fail(
-                        latest.id,
-                        actor_id=ticket.assignee,
-                        reason=f"Agent exception: {exc}",
-                        expected_version=latest.version,
-                    )
-                except (ConcurrencyError, InvalidTransitionError):
-                    pass
+            try:
+                error = f"Agent exception: {exc}"
+                ctx.fail(error)
+            except (ConcurrencyError, InvalidTransitionError, TicketPermissionError):
+                # A newer turn owns the outcome, even if it has the same assignee.
+                pass
+        finally:
+            self._handling.active = previous
+            ctx._closed = True
+        if execution is not None:
+            # A context transition already closed its execution in that transaction.
+            self._durable_store().finish_execution(execution, error)
 
     def _notify_ticket_update(self) -> None:
         with self._ticket_cond:
@@ -1107,5 +1365,11 @@ class TicketHub:
         return serve_ui(self, host=host, port=port, background=background)
 
     def close(self) -> None:
+        if getattr(self._handling, "active", False):
+            raise TicketError("Close the hub outside its handlers")
+        with self._lifecycle:
+            self._closing = True
         self._runtime.close(wait=True)
-        self.store.close()
+        with self._lifecycle:
+            self._lifecycle.wait_for(lambda: not self._active_calls)
+            self.store.close()
