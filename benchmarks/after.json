@@ -1,0 +1,38 @@
+{
+  "python": "3.14.7",
+  "sqlite": "3.53.4",
+  "platform": "Darwin",
+  "os_release": "27.2.0",
+  "machine": "arm64",
+  "history": 10000,
+  "writers": 4,
+  "writes_per_writer": 250,
+  "full_read": {
+    "p50_ms": 22.7761,
+    "p95_ms": 25.7237,
+    "p100_ms": 55.3022
+  },
+  "reply_replay": {
+    "p50_ms": 0.0295,
+    "p95_ms": 0.0373,
+    "p100_ms": 0.1182
+  },
+  "last_50": {
+    "p50_ms": 0.112,
+    "p95_ms": 0.1141,
+    "p100_ms": 0.1304
+  },
+  "begin_immediate": {
+    "p50_ms": 0.0013,
+    "p95_ms": 0.0016,
+    "p100_ms": 63.6609
+  },
+  "write": {
+    "p50_ms": 0.0596,
+    "p95_ms": 0.0944,
+    "p100_ms": 64.0172
+  },
+  "failures": 0,
+  "database_plus_wal_bytes": 7765712,
+  "database_bytes": 3657728
+}
