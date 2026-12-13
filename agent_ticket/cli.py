@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
-from .hub import TicketHub
+from .hub import Policy, TicketHub
 from .models import TicketError, TicketStatus
 
 
@@ -20,6 +20,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--db",
         default="tickets.db",
         help="Path to SQLite database file (default: tickets.db)",
+    )
+    parser.add_argument(
+        "--durable",
+        action="store_true",
+        default=None,
+        help="Enable persistent scheduling for this database (later opens inherit the setting)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -49,7 +55,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reply.add_argument("ticket_id")
     p_reply.add_argument("--by", required=True, help="Participant ID answering the prompt")
     p_reply.add_argument("--reply", required=True, help="Reply text")
-    p_reply.add_argument("--expected-version", type=int, required=True, help="Version shown with the prompt in inbox")
+    p_reply.add_argument(
+        "--expected-version", type=int, required=True, help="Version shown with the prompt in inbox"
+    )
     decision = p_reply.add_mutually_exclusive_group()
     decision.add_argument("--approve", action="store_true", help="Mark approved=True")
     decision.add_argument("--reject", action="store_true", help="Mark approved=False")
@@ -66,10 +74,14 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, policy: Policy | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    hub = TicketHub(db_path=args.db, auto_dispatch=False)
+    try:
+        hub = TicketHub(db_path=args.db, auto_dispatch=False, durable=args.durable, policy=policy)
+    except TicketError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     try:
         if args.command == "participants":
             for p in hub.list_participants():
