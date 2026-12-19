@@ -100,8 +100,11 @@ Deliver these as small, ordered changes.
 
 **Release decision.** Keep `0.3.0.dev0` for integration testing. These checks qualify the local SQLite implementation on the tested host. No stable release has been published. Additional deployment environments and downstream deduplication require their own validation.
 
-### Optional integration after stage 4 — A2A
+### 6. Validate acceptance and A2A delivery
 
-Build a separate adapter only when a real remote worker needs it. Persist the endpoint identity, remote task and context IDs, and their links to local executions. Exercise input requests, duplicate updates, disconnects, cancellation races and new tasks for revisions. A remote completion supplies a result for review. Business acceptance remains a ticket decision. Run a conformance scenario against an independent implementation before advertising interoperability.
+- [x] Persist the approver and decision, enforce reviewer ownership, and test refusal across restart, reassignment and new review rounds. See [approval tests](tests/test_approval.py).
+- [x] Add an optional snapshot adapter for one text deliverable. Exercise duplicate updates, interruption between result storage and review, cancellation before delivery and task identity across revisions.
+- [x] Compare a standalone A2A application with the embedded SDK using the same JSON-RPC peer and process exit. See the [comparison and limitations](docs/a2a.md).
+- [ ] Verify a real network interruption, an ambiguous outbound send and remote cancellation against an independent implementation before claiming interoperability.
 
 Keep model clients, broker infrastructure, a general workflow language, and UI expansion outside the core roadmap. Revisit a dependency only when a reproducible application requirement justifies it.

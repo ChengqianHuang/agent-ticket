@@ -1,10 +1,10 @@
-# 多智能体与人机协作的工单 SDK
+# agent-ticket — 面向多智能体与人机协作的嵌入式工单 SDK
 
 [English](README.md) · 简体中文
 
-`agent-ticket` 是一个 Python SDK，用工单协调多个 Agent 和人的工作。每张工单记录任务目标、负责人、当前状态和交付物。Agent 可以把工作拆成子工单，也可以向指定的人提问或请求审批。子工单结束或收到回复后，负责的 Agent 可以继续处理。
+一张工单跟踪一个业务目标。即使工作经过多个 Agent 转交、人工审批和多轮返工，也能查到下一步由谁处理、当前审核哪一版、最终验收了哪个交付物。启用 SQLite 持久化调度后，处理进程可以在提问后退出，重启后从已提交的决定继续执行。
 
-例如，人提交一项配置变更，协调 Agent 把修改和验收分别交给两个 Agent。修改前需要批准时，审批人可以在 Web 看板查看问题并回复。整个过程中，参与者都能从工单看到当前轮到谁、做过哪些决定，以及最终交付了什么。
+核心包只依赖 Python 标准库，无需模型密钥或独立服务。短流程可以使用内存模式，单机多进程协作可以共享本地 SQLite 文件。
 
 ## 快速开始
 
@@ -103,6 +103,12 @@ finally:
 - 可通过 `TicketHub(policy=...)` 注入操作权限检查。宿主负责身份认证，每个进程需独立配置策略。独立 CLI 和内置看板只适合可信本机使用。用 `hub.list_events(ticket_id, after_seq=last_seen, limit=100)` 分页读取历史。
 
 详见[运行与升级指南](docs/reliability.md)和 [SQLite 测试记录](benchmarks/README.md)。
+
+### 强制审批与验收
+
+提交时调用 `ctx.submit_review("Ready", reviewer_id="reviewer", artifact_id=patch.id, approver_id="owner")`。审核人通过 `ctx.request_input("是否验收当前版本？", target_id="owner")` 发起审批。恢复审核后读取 `ctx.ticket.approval_granted`，拒绝时用 `ctx.request_changes(...)` 退回修改。指定审核人后，只有当前审核人可以退回或验收。审批通过后仍需调用 `resolve` 才会结单。
+
+**兼容性变化**。显式回复 `approved=False` 会阻止成功结单，同样适用于旧调用方式和审核之外的提问。转派、重启或普通文字回复都不会解除限制。可以重新向同一审批人提问，由其明确改为批准。绑定审批人后，每轮重新提交都需要重新批准。旧库首次打开会升级到 schema 5，请先备份，详见[审批规则与升级说明](docs/reliability.md#approval-and-acceptance)。
 
 ### 下一版本的命令约束
 

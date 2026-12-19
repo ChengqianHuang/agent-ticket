@@ -1,8 +1,10 @@
-# agent-ticket — A ticket SDK for multi-agent and human–agent collaboration
+# agent-ticket — Embedded ticket SDK for multi-agent and human–agent collaboration
 
 English · [简体中文](README.zh-CN.md)
 
-Coordinate work through tickets. Each ticket records a goal, an assignee, a history of decisions, and the resulting artifacts. An agent can delegate a subticket, ask a person for input, or submit work for review.
+Track one business goal across agent handoffs, human decisions and revisions. A ticket records who owns the next step, which artifact is under review and who can accept it. A worker can stop after asking a question. With durable SQLite dispatch, another worker can resume after a restart.
+
+The Python core uses only the standard library. Use in-memory storage for short workflows or a local SQLite file for independent processes on one host. No model account or background service is required.
 
 ## Try the workflow
 
@@ -101,6 +103,12 @@ Use stable `key=` values on `ctx.spawn`, `ctx.comment` and `ctx.add_artifact` fo
 Pin an artifact with `ctx.submit_review(summary, reviewer_id=..., artifact_id=...)`. Changes return to the submitter by default. Questions asked during review resume in review. Use the displayed version to accept or return a reviewed artifact. Resolve records its exact ID. `ctx.wait_for_children(*ids)` returns terminal child snapshots or `None` while waiting. Return from the handler when waiting.
 
 The host supplies a policy hook and authenticates participants. The standalone CLI and board are trusted local clients. See the [operating guide](docs/reliability.md) for policy scope, worker configuration, failure handling and upgrade steps, and the [SQLite measurements](benchmarks/README.md) for test conditions.
+
+### Require approval for a review
+
+Submit with `ctx.submit_review("Ready", reviewer_id="reviewer", artifact_id=patch.id, approver_id="owner")`. The reviewer asks the owner for input with `ctx.request_input("Accept this revision?", target_id="owner")`. Inspect `ctx.ticket.approval_granted` when the reviewer resumes. Return work with `ctx.request_changes(...)` on refusal. Only the current designated reviewer can accept or return a routed review. The owner’s approval authorizes acceptance. The reviewer still calls `resolve`.
+
+**Behavior change.** An explicit `approved=False` blocks success even for older callers and outside review. A plain reply or reassignment cannot clear it. A fresh prompt to the same approver can reverse the decision. Each resubmission requires fresh approval once an approver is bound. See the [schema 5 upgrade and approval rules](docs/reliability.md#approval-and-acceptance).
 
 ### Command rules for the next release
 
