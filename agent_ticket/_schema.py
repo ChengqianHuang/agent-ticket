@@ -5,7 +5,7 @@ import sqlite3
 
 from .models import SchemaError, TicketValidationError
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _BASE = (
     """CREATE TABLE IF NOT EXISTS participants (
@@ -164,6 +164,30 @@ def _index_replies(conn: sqlite3.Connection) -> None:
                     WHERE event_type = 'input_provided'""")
 
 
+def _upgrade_approvals(conn: sqlite3.Connection) -> None:
+    conn.execute("ALTER TABLE tickets ADD COLUMN approver_id TEXT")
+    conn.execute("ALTER TABLE tickets ADD COLUMN approval_granted INTEGER CHECK(approval_granted IN (0,1))")
+    # Legacy replies have no dedicated decision column. Preserve unresolved refusals
+    # on active tickets, including when the last reply was just a clarification.
+    rows = conn.execute(
+        """SELECT e.ticket_id, e.actor_id, e.payload_json FROM ticket_events e
+           JOIN tickets t ON t.id = e.ticket_id
+           WHERE e.event_type = 'input_provided' AND t.status NOT IN ('done','cancelled','failed')
+           ORDER BY e.ticket_id, e.seq"""
+    )
+    for ticket_id, actor, payload in rows:
+        decision = json.loads(payload).get("approved")
+        if decision is False:
+            conn.execute(
+                "UPDATE tickets SET approver_id=?, approval_granted=0 WHERE id=?", (actor, ticket_id)
+            )
+        elif decision is True:
+            conn.execute(
+                "UPDATE tickets SET approver_id=NULL, approval_granted=NULL WHERE id=? AND approver_id=?",
+                (ticket_id, actor),
+            )
+
+
 def _version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if not 0 <= version <= SCHEMA_VERSION:
@@ -227,6 +251,8 @@ def initialize(conn: sqlite3.Connection, durable: bool | None) -> bool:
                 conn.execute(statement)
         if version < 4:
             _index_replies(conn)
+        if version < 5:
+            _upgrade_approvals(conn)
         if version < SCHEMA_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         if durable is True:

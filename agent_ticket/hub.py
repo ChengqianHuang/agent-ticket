@@ -243,7 +243,12 @@ class TicketContext:
         )
 
     def submit_review(
-        self, summary: str, *, reviewer_id: str | None = None, artifact_id: str | None = None
+        self,
+        summary: str,
+        *,
+        reviewer_id: str | None = None,
+        artifact_id: str | None = None,
+        approver_id: str | None = None,
     ) -> Ticket:
         return self._hub.submit_review(
             self._ticket_id,
@@ -251,6 +256,7 @@ class TicketContext:
             summary=summary,
             reviewer_id=reviewer_id,
             artifact_id=artifact_id,
+            approver_id=approver_id,
             expected_version=self._write_version(),
             _execution=self.execution,
         )
@@ -886,6 +892,17 @@ class TicketHub:
                 f"Ticket '{ticket_id}' is waiting for '{ticket.waiting_for}', not '{actor_id}'"
             )
 
+        # A refusal also protects older callers that never named an approver.
+        # Ordinary answers cannot erase it, even after transfer to another worker.
+        approver = ticket.approver_id
+        decision = ticket.approval_granted
+        if approver is None and approved is not None and (ticket.review_suspended or not approved):
+            approver = actor_id
+        if approved is not None and approver is not None:
+            if actor_id != approver:
+                raise TicketPermissionError(f"Only '{approver}' can decide this approval")
+            decision = approved
+
         expires_at = ticket.expires_at
         if expires_at is not None and expires_at <= utc_now_iso():
             expires_at = None
@@ -897,6 +914,8 @@ class TicketHub:
                 actor_id=actor_id,
                 event_type=EventType.INPUT_PROVIDED,
                 payload=payload,
+                approver_id=approver,
+                approval_granted=decision,
                 expires_at=expires_at,
                 expected_version=expected_version,
                 waiting_for=None,
@@ -952,6 +971,7 @@ class TicketHub:
         summary: str,
         reviewer_id: str | None = None,
         artifact_id: str | None = None,
+        approver_id: str | None = None,
         expected_version: int | None = None,
         _execution: Execution | None = None,
     ) -> Ticket:
@@ -960,6 +980,12 @@ class TicketHub:
             self._require_participant(reviewer_id)
         ticket = self._require_ticket(ticket_id)
         self._authorize(Action.SUBMIT_REVIEW, actor_id, ticket, reviewer_id)
+        if approver_id is not None:
+            self._require_participant(approver_id)
+            if ticket.approver_id is not None and approver_id != ticket.approver_id:
+                raise TicketPermissionError("Cannot replace the required approver")
+        else:
+            approver_id = ticket.approver_id
         next_assignee = reviewer_id or ticket.assignee
         artifacts = self.list_artifacts(ticket_id)
         if artifact_id is None and artifacts:
@@ -977,6 +1003,7 @@ class TicketHub:
                 "summary": summary,
                 "reviewer_id": next_assignee,
                 "reviewer_requested": reviewer_id is not None,
+                "approver_id": approver_id,
                 "submitter_id": actor_id,
                 "artifact_id": artifact_id,
                 "review_revision": ticket.review_revision + 1,
@@ -988,6 +1015,8 @@ class TicketHub:
             reviewer_id=reviewer_id,
             review_revision=ticket.review_revision + 1,
             review_artifact_id=artifact_id,
+            approver_id=approver_id,
+            approval_granted=None,
             result_summary=summary,
         )
         if reviewer_id is not None:
@@ -1008,7 +1037,9 @@ class TicketHub:
         ticket = self._require_ticket(ticket_id)
         if ticket.status != TicketStatus.IN_REVIEW:
             raise InvalidTransitionError(f"Ticket '{ticket_id}' must be in_review to request changes")
-        if ticket.review_artifact_id and expected_version is None:
+        _check_version(ticket, expected_version)
+        ticket.require_reviewer(actor_id)
+        if (ticket.review_artifact_id or ticket.approver_id is not None) and expected_version is None:
             raise ConcurrencyError("Requesting changes requires the displayed review version")
         target = assignee_id or ticket.submitter_id or ticket.assignee
         self._authorize(Action.REQUEST_CHANGES, actor_id, ticket, target)
@@ -1030,6 +1061,7 @@ class TicketHub:
             expected_version=expected_version,
             _execution=_execution,
             assignee=target,
+            approval_granted=None,
         )
         self._maybe_dispatch(saved.id)
         return saved
@@ -1046,11 +1078,13 @@ class TicketHub:
         self._require_participant(actor_id)
         ticket = self._require_ticket(ticket_id)
         self._authorize(Action.RESOLVE, actor_id, ticket, None)
-        if ticket.review_artifact_id and ticket.status not in TERMINAL_STATUSES:
-            if ticket.status != TicketStatus.IN_REVIEW:
-                raise InvalidTransitionError("Resubmit the revised artifact before acceptance")
-            if expected_version is None:
-                raise ConcurrencyError("Artifact acceptance requires the displayed review version")
+        if ticket.status not in TERMINAL_STATUSES:
+            _check_version(ticket, expected_version)
+            ticket.require_acceptance(actor_id)
+            if ticket.status == TicketStatus.IN_REVIEW and expected_version is None and (
+                ticket.review_artifact_id or ticket.approver_id is not None
+            ):
+                raise ConcurrencyError("Acceptance requires the displayed review version")
         return self._transition(
             ticket,
             TicketStatus.DONE,

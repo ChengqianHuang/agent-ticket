@@ -306,6 +306,25 @@ class Ticket:
     review_artifact_id: str | None = None
     accepted_artifact_id: str | None = None
     review_suspended: bool = False
+    approver_id: str | None = None
+    approval_granted: bool | None = None
+
+    def require_reviewer(self, actor_id: str) -> None:
+        if (
+            self.status == TicketStatus.IN_REVIEW
+            and self.reviewer_id is not None
+            and actor_id != self.reviewer_id
+        ):
+            raise TicketPermissionError(f"Review belongs to '{self.reviewer_id}'")
+
+    def require_acceptance(self, actor_id: str) -> None:
+        self.require_reviewer(actor_id)
+        if self.approver_id is not None and self.approval_granted is not True:
+            raise TicketPermissionError(f"Acceptance requires approval by '{self.approver_id}'")
+        if self.status != TicketStatus.IN_REVIEW and (
+            self.review_artifact_id or (self.approver_id is not None and self.review_revision)
+        ):
+            raise InvalidTransitionError("Resubmit the revised work before acceptance")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -337,4 +356,6 @@ class Ticket:
             "review_artifact_id": self.review_artifact_id,
             "accepted_artifact_id": self.accepted_artifact_id,
             "review_suspended": self.review_suspended,
+            "approver_id": self.approver_id,
+            "approval_granted": self.approval_granted,
         }

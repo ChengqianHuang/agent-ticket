@@ -201,6 +201,8 @@ class SQLiteTicketStore:
             review_artifact_id=row["review_artifact_id"],
             accepted_artifact_id=row["accepted_artifact_id"],
             review_suspended=bool(row["review_suspended"]),
+            approver_id=row["approver_id"],
+            approval_granted=None if row["approval_granted"] is None else bool(row["approval_granted"]),
         )
 
     @staticmethod
@@ -470,6 +472,10 @@ class SQLiteTicketStore:
         event: TicketEvent,
     ) -> Ticket:
         with self._write():
+            if ticket.status == TicketStatus.DONE:
+                current = self.get_ticket(ticket.id)
+                if current is not None and current.version == expected_version:
+                    current.require_acceptance(event.actor_id)
             return self._update_ticket(ticket, expected_version, event)
 
     def complete_ticket(
@@ -490,6 +496,8 @@ class SQLiteTicketStore:
                 raise InvalidTransitionError(
                     f"Cannot complete '{ticket.id}' from '{current.status.value}' as '{ticket.status.value}'"
                 )
+            if ticket.status == TicketStatus.DONE:
+                current.require_acceptance(event.actor_id)
             field = "summary" if ticket.status == TicketStatus.DONE else "reason"
             if (
                 event.payload.get("from") != current.status.value
@@ -579,7 +587,8 @@ class SQLiteTicketStore:
                 result_summary = ?,
                 updated_at = ?,
                 submitter_id = ?, reviewer_id = ?, review_revision = ?,
-                review_artifact_id = ?, accepted_artifact_id = ?, review_suspended = ?
+                review_artifact_id = ?, accepted_artifact_id = ?, review_suspended = ?,
+                approver_id = ?, approval_granted = ?
             WHERE id = ? AND version = ?
             """,
             (
@@ -608,6 +617,8 @@ class SQLiteTicketStore:
                 ticket.review_artifact_id,
                 ticket.accepted_artifact_id,
                 int(ticket.review_suspended),
+                ticket.approver_id,
+                ticket.approval_granted,
                 ticket.id,
                 expected_version,
             ),

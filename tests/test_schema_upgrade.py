@@ -13,6 +13,7 @@ from agent_ticket import (
     SchemaError,
     SQLiteTicketStore,
     TicketHub,
+    TicketPermissionError,
     TicketStatus,
     _schema,
 )
@@ -52,6 +53,30 @@ class SchemaUpgradeTests(unittest.TestCase):
         self.assertEqual([e.ticket_id for e in hub.list_executions()], [waiting.id])
         hub.resume_ticket(idle.id, actor_id="owner", expected_version=idle.version)
         self.assertEqual([e.ticket_id for e in hub.list_executions()], [waiting.id, idle.id])
+
+    def test_v4_rejection_survives_upgrade_and_later_clarification(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for statement in _schema._EXECUTIONS + _schema._RECOVERY + _schema._REVIEW:
+                db.execute(statement)
+            _schema._index_replies(db)
+            db.execute("PRAGMA user_version=4")
+            ticket_id, = db.execute("SELECT id FROM tickets WHERE title='waiting'").fetchone()
+            db.execute(
+                """UPDATE tickets SET status='in_review', review_revision=1, waiting_for=NULL,
+                   pending_prompt=NULL, version=version+3 WHERE id=?""", (ticket_id,)
+            )
+            for seq, payload in [(6, {"approved": False}), (7, {"reply": "clarification"})]:
+                db.execute(
+                    """INSERT INTO ticket_events
+                       (id,ticket_id,seq,actor_id,event_type,payload_json,created_at)
+                       VALUES (?,?,?,'owner','input_provided',?,'2025-01-01')""",
+                    (f"old-{seq}", ticket_id, seq, json.dumps(payload)),
+                )
+            db.commit()
+        with closing(TicketHub(db_path=str(self.path), auto_dispatch=False)) as hub:
+            self.assertEqual(hub.get_ticket(ticket_id).approver_id, "owner")
+            with self.assertRaises(TicketPermissionError):
+                hub.resolve(ticket_id, actor_id="agent", summary="done")
 
     def test_failure_after_ddl_rolls_back_entire_upgrade(self):
         broken = _schema._EXECUTIONS + ("INSERT INTO missing_table VALUES (1)",)
