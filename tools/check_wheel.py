@@ -9,12 +9,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SMOKE = """
+from importlib.util import find_spec
 from pathlib import Path
 import sys
 import urllib.request
 import agent_ticket
 
 assert Path(agent_ticket.__file__).is_relative_to(sys.prefix)
+assert find_spec("agent_ticket.a2a") is not None
+assert find_spec("a2a") is None
 hub = agent_ticket.TicketHub(db_path="wheel.db", durable=True, auto_dispatch=False)
 try:
     hub.register_human("reader", "Reader")

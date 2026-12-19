@@ -5,11 +5,15 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-ticket"
 version = "0.3.0.dev0"
-description = "Out-of-the-box ticket-centric SDK for human-agent and agent-agent collaboration"
+description = "Embedded, durable coordination for people and agents"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = []
+
+[project.optional-dependencies]
+a2a = ["a2a-sdk>=1.4.1,<1.5"]
+a2a-demo = ["a2a-sdk[http-server,sqlite]==1.4.1"]
 
 [project.scripts]
 agent-ticket = "agent_ticket.cli:main"
